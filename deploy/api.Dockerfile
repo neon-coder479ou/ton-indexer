@@ -14,4 +14,4 @@ COPY . /usr/src/ton-indexer
 WORKDIR /usr/src/ton-indexer
 
 # entrypoint
-ENTRYPOINT ["gunicorn", "webserver.main:app", "-k", "uvicorn.workers.UvicornWorker"]
+ENTRYPOINT ["gunicorn", "api.main:app", "-k", "uvicorn.workers.UvicornWorker"]
