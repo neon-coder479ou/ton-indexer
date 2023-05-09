@@ -127,10 +127,6 @@ services:
         aliases:
           - ${TONCENTER_ENV:?}-indexer-api
 
-volumes:
-  postgres_data:
-    external: false
-
 networks:
   internal:
     attachable: true
