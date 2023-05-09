@@ -1,17 +1,21 @@
 import asyncio
+import argparse
 from asgiref.sync import sync_to_async
 from collections import deque
 import time
 import sys
 import traceback
-from indexer.celery import app
-from indexer.tasks import get_last_mc_block, fetch_blocks, insert_blocks, index_interfaces
-from indexer.database import init_database, SessionMaker
-from indexer.crud import get_existing_seqnos_between_interval
+from indexer.core.celery import app
+from indexer.core.tasks import get_last_mc_block, fetch_blocks, insert_blocks, index_interfaces
+from indexer.core.database import init_database, SessionMaker
+from indexer.core.crud import get_existing_seqnos_between_interval
 from pytonlib import TonlibError, LiteServerTimeout, BlockDeleted
-from config import settings
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
+
+from indexer.core.settings import Settings
+
+settings = Settings()
 
 def wait_for_broker_connection():
     while True:
@@ -62,7 +66,7 @@ class IndexScheduler:
                     continue
 
                 chunk = []
-                while len(chunk) < settings.indexer.blocks_per_task:
+                while len(chunk) < settings.blocks_per_task:
                     try:
                         seqno_to_fetch = self.seqnos_to_process_queue.popleft()
                     except IndexError:
@@ -87,7 +91,7 @@ class IndexScheduler:
         while True:
             try:
                 chunk = []
-                while len(chunk) < settings.indexer.blocks_per_task:
+                while len(chunk) < settings.blocks_per_task:
                     try:
                         block_to_insert = self.blocks_to_insert_queue.popleft()
                     except IndexError:
@@ -196,7 +200,7 @@ class IndexScheduler:
         while True:
             try:
                 chunk = []
-                while len(chunk) < settings.indexer.blocks_per_task:
+                while len(chunk) < settings.blocks_per_task:
                     try:
                         blocks_to_index_interfaces = self.blocks_to_index_interfaces_queue.popleft()
                     except IndexError:
@@ -277,7 +281,7 @@ class BackwardScheduler(IndexScheduler):
     
     def run(self):
         self.loop = asyncio.get_event_loop()
-        self.max_parallel_tasks_semaphore = asyncio.Semaphore(4 * settings.indexer.workers_count)
+        self.max_parallel_tasks_semaphore = asyncio.Semaphore(settings.max_scheduled_tasks)
         self.loop.run_until_complete(self.schedule_seqnos())
         self.check_liteserver_health_task = self.loop.create_task(self._check_liteserver_health())
         self.fetch_blocks_task = self.loop.create_task(self._fetch_blocks(return_on_empty=True))
@@ -289,9 +293,9 @@ class BackwardScheduler(IndexScheduler):
         self.loop.run_until_complete(self._wait_finish())
 
     async def schedule_seqnos(self):
-        logger.info(f"Backward scheduler started. From {settings.indexer.init_mc_seqno} to {settings.indexer.smallest_mc_seqno}.")
+        logger.info(f"Backward scheduler started. From {settings.bottom_seqno} to {settings.start_seqno}.")
 
-        seqnos_to_index = await self._not_indexed_seqnos_between(settings.indexer.smallest_mc_seqno, settings.indexer.init_mc_seqno)
+        seqnos_to_index = await self._not_indexed_seqnos_between(settings.bottom_seqno, settings.start_seqno)
         seqnos_to_index.reverse()
 
         self.seqnos_to_process_queue.extend(seqnos_to_index)
@@ -311,7 +315,7 @@ class BackwardScheduler(IndexScheduler):
             self.insert_blocks_read_results_task.cancel()
             await self.insert_blocks_read_results_task
             logger.info('Backward scheduler finished working')
-            not_indexed = await self._not_indexed_seqnos_between(settings.indexer.smallest_mc_seqno, settings.indexer.init_mc_seqno)
+            not_indexed = await self._not_indexed_seqnos_between(settings.bottom_seqno, settings.start_seqno)
             if len(not_indexed) > 0:
                 logger.info('Failed to index following seqnos: {seqnos}', seqnos=not_indexed)
             else:
@@ -324,11 +328,11 @@ class ForwardScheduler(IndexScheduler):
     def __init__(self, celery_queue):
         super(ForwardScheduler, self).__init__(celery_queue)
         self.reschedule_failed_blocks = True
-        self.current_seqno = settings.indexer.init_mc_seqno + 1
+        self.current_seqno = settings.start_seqno + 1
     
     def run(self):
         self.loop = asyncio.get_event_loop()
-        self.max_parallel_tasks_semaphore = asyncio.Semaphore(4 * settings.indexer.workers_count)
+        self.max_parallel_tasks_semaphore = asyncio.Semaphore(settings.max_scheduled_tasks)
         self.check_liteserver_health_task = self.loop.create_task(self._check_liteserver_health())
         self.get_new_blocks_task = self.loop.create_task(self._get_new_blocks())
         self.fetch_blocks_task = self.loop.create_task(self._fetch_blocks(return_on_empty=False))
@@ -379,15 +383,23 @@ class ForwardScheduler(IndexScheduler):
                 logger.error("Task _get_new_blocks raised exception: {exception}", exception=e)
 
 if __name__ == "__main__":
-    if sys.argv[1] == 'backward':
-        init_database(create=False)
-        wait_for_broker_connection()
-        scheduler = BackwardScheduler(sys.argv[2])
-        scheduler.run()
-    elif sys.argv[1] == 'forward':
-        init_database(create=True)
-        wait_for_broker_connection()
-        scheduler = ForwardScheduler(sys.argv[2])
-        scheduler.run()
-    else:
-        raise Exception("Pass direction in argument: backward/forward")
+    parser = argparse.ArgumentParser('ton-index scheduler')
+    parser.add_argument('-q', '--queue', type=str, default=None, help='Task queue')
+    parser.add_argument('-i', '--init', action='store_true', help='Init database')
+    parser.add_argument('direction', type=str, choices=['forward', 'backward'], help='Scheduler type')
+    args = parser.parse_args()
+
+    if args.queue is None:
+        args.queue = args.direction + "_queue"
+    
+    logger.info('Sleeping 10 seconds before start')
+    time.sleep(10)
+    init_database(create=args.init)
+    wait_for_broker_connection()
+    
+    if args.direction == 'backward':
+        scheduler = BackwardScheduler(args.queue)
+    elif args.direction == 'forward':
+        scheduler = ForwardScheduler(args.queue)
+    
+    scheduler.run()

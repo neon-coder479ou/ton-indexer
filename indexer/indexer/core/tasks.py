@@ -1,26 +1,39 @@
 from celery.signals import worker_process_init
-from indexer.celery import app
+from indexer.core.celery import app
+
 import asyncio
-import sys
-import os
+import uvloop
 import json
 import traceback
 import queue
 
 from pathlib import Path
 
-from config import settings
 from pytonlib import TonlibClient
 from pytonlib.utils.tokens import *
 from tvm_valuetypes import serialize_tvm_stack
 
-from indexer.database import *
-from indexer.crud import *
+from indexer.core.database import (
+    MASTERCHAIN_INDEX,
+    MASTERCHAIN_SHARD,
+    engine,
+    SessionMaker
+)
+from indexer.core.crud import (
+    insert_by_seqno_core,
+    get_existing_seqnos_from_list,
+    get_existing_code_hashes,
+    insert_code_hash_interfaces_core
+)
+from indexer.core.settings import Settings
+from loguru import logger
 
-import uvloop
 
 loop = None
 index_worker = None
+settings = Settings()
+logger.error(f"{settings.dict()}")
+
 
 @worker_process_init.connect()
 def configure_worker(signal=None, sender=None, **kwargs):
@@ -29,9 +42,9 @@ def configure_worker(signal=None, sender=None, **kwargs):
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
     loop = asyncio.get_event_loop()
     index_worker = IndexWorker(loop, 
-                               0, 
-                               use_ext_method=settings.indexer.use_ext_method, 
-                               cdll_path=settings.indexer.cdll_path)
+                               settings.ls_index, 
+                               use_ext_method=settings.use_ext_method, 
+                               cdll_path=settings.cdll_path)
 
 class InterfaceDetector:
     def __init__(self, client: TonlibClient):
@@ -134,7 +147,7 @@ class InterfaceDetector:
             assert len(r['stack']) == 3
             read_stack_num(r['stack'][0])
             read_stack_num(r['stack'][1])
-            read_stack_slice(r['stack'][2])
+            read_stack_slice(r['stack'][2])  # FIXME: method not exists
         except:
             return []
         return ["nft_royalty"]
@@ -165,7 +178,7 @@ class InterfaceDetector:
             return []
         try:
             assert len(r['stack']) == 3
-            read_stack_slice(r['stack'][0])
+            read_stack_slice(r['stack'][0])  # FIXME: method not exists
             read_stack_num(r['stack'][1])
             read_stack_num(r['stack'][2])
         except:
@@ -175,10 +188,10 @@ class InterfaceDetector:
 
 class IndexWorker():
     def __init__(self, loop, ls_index, use_ext_method=False, cdll_path=None):
-        with open(settings.indexer.liteserver_config, 'r') as f:
+        with open(settings.liteserver_config, 'r') as f:
             tonlib_config = json.loads(f.read())
         
-        keystore = f'./private/ton_keystore_{ls_index}'
+        keystore = f'/tmp/ton_keystore_{ls_index}'
         Path(keystore).mkdir(parents=True, exist_ok=True)
     
         self.use_ext_method = use_ext_method

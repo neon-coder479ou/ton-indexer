@@ -11,12 +11,13 @@ from sqlalchemy.orm import Session
 
 from pytonlib.utils.address import detect_address
 
-from config import settings
+from indexer.api.api_v0 import schemas
+from indexer.core.database import SessionMaker
+from indexer.core import crud
+from indexer.core.settings import Settings
 
-from . import schemas
-from indexer.database import SessionMaker
-from indexer import crud
 
+settings = Settings()
 router = APIRouter()
 
 # Dependency
