@@ -8,9 +8,10 @@ from sqlalchemy.orm import Session
 
 from pytonlib.utils.address import detect_address
 
-from . import schemas
-from indexer.database import SessionMaker
-from indexer import crud
+from indexer.core.database import SessionMaker
+from indexer.core import schemas
+from indexer.core import crud
+
 
 # TODO: Move to pytonlib
 from pytonlib.utils.common import hex_to_b64str

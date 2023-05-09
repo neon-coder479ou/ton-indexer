@@ -1,16 +1,27 @@
 from typing import Optional
 from collections import defaultdict
 
-from sqlalchemy import and_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import joinedload, Session, contains_eager
 from sqlalchemy.future import select
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 
 
-from indexer.database import *
-from dataclasses import asdict
+from indexer.core.database import (
+    Base,
+    Block,
+    BlockHeader,
+    Transaction,
+    Message,
+    MessageContent,
+    CodeHashInterfaces,
+    engine,
+    MASTERCHAIN_INDEX,
+    MASTERCHAIN_SHARD
+)
 from loguru import logger
+
 
 class DataNotFound(Exception):
     pass
@@ -48,6 +59,7 @@ class MessageNotFound(DataNotFound):
 
     def __str__(self):
         return f"Message not found source: {self.source} destination: {self.destination} created_lt: {self.created_lt}"
+
 
 async def get_existing_seqnos_from_list(session, seqnos):
     seqno_filters = [Block.seqno == seqno for seqno in seqnos]

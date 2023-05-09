@@ -5,22 +5,26 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from config import settings
-from indexer import crud
+from indexer.core import crud
 from api.api_v0.main import router as router_v0
 from api.api_v1.main import router as router_v1
+
+from indexer.core.settings import Settings
+
+settings = Settings()
+
 
 logging.basicConfig(format='%(asctime)s %(module)-15s %(message)s',
                     level=logging.INFO)
 logger = logging.getLogger(__name__)
-# logging.getLogger('sqlalchemy.engine').setLevel(logging.INFO)
 
 description = ''
 app = FastAPI(
     title="TON Index",
     description=description,
     version='0.1.0',
-    root_path=settings.webserver.api_root_path,
+    root_path=settings.api_root_path,
+    openapi_url=settings.api_root_path + '/openapi.json'
     docs_url='/',
 )
 
@@ -46,6 +50,6 @@ def generic_exception_handler(request, exc):
 def startup():
     logger.info('Service started successfully')
 
+app.include_router(router_v1, prefix='/v1')
 app.include_router(router_v0, prefix='/v0', include_in_schema=False, deprecated=True)
 app.include_router(router_v0, prefix='', include_in_schema=True, deprecated=True)
-app.include_router(router_v1, prefix='/v1')

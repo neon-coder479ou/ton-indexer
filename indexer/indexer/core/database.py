@@ -27,25 +27,25 @@ from sqlalchemy.future import select
 
 import asyncpg
 
-from config import settings as S
+from indexer.core.settings import Settings
 from loguru import logger
 
 MASTERCHAIN_INDEX = -1
 MASTERCHAIN_SHARD = -9223372036854775808
 
-with open(S.postgres.password_file, 'r') as f:
-    db_password = f.read()
+settings = Settings()
 
 # init database
-def get_engine(database):
-    engine = create_async_engine('postgresql+asyncpg://{user}:{db_password}@{host}:{port}/{dbname}'.format(host=S.postgres.host,
-                                                                                             port=S.postgres.port,
-                                                                                             user=S.postgres.user,
-                                                                                             db_password=db_password,
-                                                                                             dbname=database), pool_size=20, max_overflow=10, echo=False)
+def get_engine(settings: Settings):
+    logger.critical(settings.pg_dsn)
+    engine = create_async_engine(settings.pg_dsn, 
+                                 pool_size=128, 
+                                 max_overflow=24, 
+                                 pool_timeout=128,
+                                 echo=False)
     return engine
 
-engine = get_engine(S.postgres.dbname)
+engine = get_engine(settings)
 
 SessionMaker = sessionmaker(bind=engine, class_=AsyncSession)
 
