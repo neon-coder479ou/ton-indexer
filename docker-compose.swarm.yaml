@@ -1,6 +1,8 @@
 version: '3.9'
 
 x-indexer-environment: &indexer-environment
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
   POSTGRES_USER: postgres
   POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
   POSTGRES_DBNAME: ton_index
@@ -20,99 +22,16 @@ x-indexer-environment: &indexer-environment
   TON_INDEXER_BOTTOM_SEQNO:
 
 services:
-  rabbitmq:
-    image: rabbitmq:latest
-    deploy:
-      mode: replicated
-      replicas: 1
-      restart_policy:
-        condition: on-failure
-      placement:
-        constraints:
-          - "node.labels.${TONCENTER_ENV:?}.indexer.broker==true"
-    networks:
-      internal:
-
-  redis:
-    image: redis:latest
-    deploy:
-      mode: replicated
-      replicas: 1
-      restart_policy:
-        condition: on-failure
-      placement:
-        constraints:
-          - "node.labels.${TONCENTER_ENV:?}.indexer.broker==true"
-    networks:
-      internal:
-  
-  indexer-worker:
-    image: ${DOCKER_REGISTRY:-docker.io/toncenter}/ton-indexer:${IMAGE_TAG:?}
+  indexer-api:
+    image: ${DOCKER_REGISTRY:-localhost:5000}/ton-indexer:${IMAGE_TAG:?}
     build:
       context: indexer
       dockerfile: Dockerfile
       args:
         TON_REPO:
         TON_BRANCH:
-    command: celery -A indexer.core worker --loglevel=INFO -E --autoscale=${TON_INDEXER_MAX_WORKERS:-8},${TON_INDEXER_MIN_WORKERS:-1} \
-             -Q backward_queue,forward_queue
-    environment: *indexer-environment
     secrets:
       - postgres_password
-      - tonlib_config
-    deploy:
-      mode: replicated
-      replicas: 1
-      restart_policy:
-        condition: any
-        delay: 30s
-      placement:
-        constraints:
-          - "node.labels.${TONCENTER_ENV:?}.indexer.worker==true"
-    tty: true
-    networks:
-      internal:
-  # indexer-scheduler-backward:
-  #   image: ${DOCKER_REGISTRY:-localhost:5000}/ton-indexer:${IMAGE_TAG:?}
-  #   command: python3 -m indexer.scheduler --queue backward_queue backward
-  #   environment: *indexer-environment
-  #   secrets:
-  #     - postgres_password
-  #     - tonlib_config
-  #   networks:
-  #     internal:
-  #   deploy:
-  #     mode: replicated
-  #     replicas: 1
-  #     restart_policy:
-  #       condition: on-failure
-  #     placement:
-  #       constraints:
-  #         - "node.labels.${TONCENTER_ENV:?}.indexer.worker==true"
-
-  indexer-scheduler-forward:
-    image: ${DOCKER_REGISTRY:-localhost:5000}/ton-indexer:${IMAGE_TAG:?}
-    command: python3 -m indexer.scheduler --init --queue forward_queue forward
-    environment: *indexer-environment
-    secrets:
-      - postgres_password
-      - tonlib_config
-    networks:
-      internal:
-    deploy:
-      mode: replicated
-      replicas: 1
-      restart_policy:
-        condition: on-failure
-      placement:
-        constraints:
-          - "node.labels.${TONCENTER_ENV:?}.indexer.worker==true"
-
-  indexer-api:
-    image: ${DOCKER_REGISTRY:-localhost:5000}/ton-indexer:${IMAGE_TAG:?}
-    secrets:
-      - postgres_password
-      - tonlib_config
     command: gunicorn indexer.api.main:app -k uvicorn.workers.UvicornWorker --bind=0.0.0.0:8081 -w 8
     environment: *indexer-environment 
     deploy:
@@ -137,5 +56,5 @@ networks:
 secrets:
   postgres_password:
     file: private/postgres_password
-  tonlib_config:
-    file: ${TON_INDEXER_LITESERVER_CONFIG:?}
+  # tonlib_config:
+  #   file: ${TON_INDEXER_LITESERVER_CONFIG:?}
