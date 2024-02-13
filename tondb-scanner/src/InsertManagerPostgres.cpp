@@ -1,4 +1,3 @@
-#include <chrono>
 #include <mutex>
 #include "td/utils/JsonBuilder.h"
 #include "InsertManagerPostgres.h"
@@ -23,6 +22,22 @@ std::string content_to_json_string(const std::map<std::string, std::string> &con
   return jetton_content_json.string_builder().as_cslice().str();
 }
 
+
+std::string InsertManagerPostgres::Credential::get_connection_string()  {
+  return (
+    "hostaddr=" + host +
+    " port=" + std::to_string(port) + 
+    (user.length() ? " user=" + user : "") +
+    (password.length() ? " password=" + password : "") +
+    (dbname.length() ? " dbname=" + dbname : "")
+  );
+}
+
+
+
+//
+// BitHasher
+//
 struct BitArrayHasher {
   std::size_t operator()(const td::Bits256& k) const {
     std::size_t seed = 0;
@@ -32,20 +47,29 @@ struct BitArrayHasher {
     return seed;
   }
 };
+
+
 // This set is used as a synchronization mechanism to prevent multiple queries for the same message
 // Otherwise Posgres will throw an error deadlock_detected
 std::unordered_set<td::Bits256, BitArrayHasher> messages_in_progress;
 std::unordered_set<td::Bits256, BitArrayHasher> msg_bodies_in_progress;
 std::mutex messages_in_progress_mutex;
+std::mutex latest_account_states_update_mutex;
 
-void InsertBatchMcSeqnos::start_up() {
+
+//
+// InsertBatchPostgres
+//
+void InsertBatchPostgres::start_up() {
+  connection_string_ = credential_.get_connection_string();
+
   std::vector<schema::Message> messages;
   std::vector<TxMsg> tx_msgs;
   std::vector<MsgBody> msg_bodies;
   {
     std::lock_guard<std::mutex> guard(messages_in_progress_mutex);
-    for (const auto& mc_block : mc_blocks_) {
-      for (const auto& blk : mc_block->blocks_) {
+    for (const auto& task : insert_tasks_) {
+      for (const auto& blk : task.parsed_block_->blocks_) {
         for (const auto& transaction : blk.transactions) {
           if (transaction.in_msg.has_value()) {
             auto &msg = transaction.in_msg.value();
@@ -99,24 +123,32 @@ void InsertBatchMcSeqnos::start_up() {
     }
 
     pqxx::work txn(c);
-    insert_blocks(txn, mc_blocks_);
-    insert_transactions(txn, mc_blocks_);
+    insert_blocks(txn, insert_tasks_);
+    insert_shard_state(txn, insert_tasks_);
+    insert_transactions(txn, insert_tasks_);
     insert_messsages(txn, messages, msg_bodies, tx_msgs);
-    insert_account_states(txn, mc_blocks_);
-    insert_latest_account_states(txn, mc_blocks_);
-    insert_jetton_transfers(txn, mc_blocks_);
-    insert_jetton_burns(txn, mc_blocks_);
-    insert_nft_transfers(txn, mc_blocks_);
-    txn.commit();
+    insert_account_states(txn, insert_tasks_);
+    insert_jetton_transfers(txn, insert_tasks_);
+    insert_jetton_burns(txn, insert_tasks_);
+    insert_nft_transfers(txn, insert_tasks_);
 
-    LOG(WARNING) << "Inserted " 
-          << mc_blocks_.size() << " mc blocks, "
-          << blocks_count_ << " blocks, " 
-          << transactions_count_ << " txs, " 
-          << messages_count_ << " msgs";
+    // update account states
+    {
+      std::lock_guard<std::mutex> guard(latest_account_states_update_mutex);
+      insert_latest_account_states(txn, insert_tasks_);
+      txn.commit();
+    }
+    
+    for(auto& task : insert_tasks_) {
+      task.promise_.set_value(td::Unit());
+    }
 
     promise_.set_value(td::Unit());
   } catch (const std::exception &e) {
+    for(auto& task : insert_tasks_) {
+      task.promise_.set_error(td::Status::Error(ErrorCode::DB_ERROR, PSLICE() << "Error inserting to PG: " << e.what()));
+    }
+
     promise_.set_error(td::Status::Error(ErrorCode::DB_ERROR, PSLICE() << "Error inserting to PG: " << e.what()));
   }
 
@@ -126,69 +158,13 @@ void InsertBatchMcSeqnos::start_up() {
       messages_in_progress.erase(msg.hash);
     }
   }
+
   stop();
 }
 
-void InsertBatchMcSeqnos::insert_blocks(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
-  std::ostringstream query;
-  query << "INSERT INTO blocks (workchain, shard, seqno, root_hash, file_hash, mc_block_workchain, "
-                                "mc_block_shard, mc_block_seqno, global_id, version, after_merge, before_split, "
-                                "after_split, want_split, key_block, vert_seqno_incr, flags, gen_utime, start_lt, "
-                                "end_lt, validator_list_hash_short, gen_catchain_seqno, min_ref_mc_seqno, "
-                                "prev_key_block_seqno, vert_seqno, master_ref_seqno, rand_seed, created_by, tx_count) VALUES ";
 
-  bool is_first = true;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto& block : mc_block->blocks_) {
-      if (is_first) {
-        is_first = false;
-      } else {
-        query << ", ";
-      }
-      query << "("
-            << block.workchain << ","
-            << block.shard << ","
-            << block.seqno << ","
-            << TO_SQL_STRING(block.root_hash) << ","
-            << TO_SQL_STRING(block.file_hash) << ","
-            << TO_SQL_OPTIONAL(block.mc_block_workchain) << ","
-            << TO_SQL_OPTIONAL(block.mc_block_shard) << ","
-            << TO_SQL_OPTIONAL(block.mc_block_seqno) << ","
-            << block.global_id << ","
-            << block.version << ","
-            << TO_SQL_BOOL(block.after_merge) << ","
-            << TO_SQL_BOOL(block.before_split) << ","
-            << TO_SQL_BOOL(block.after_split) << ","
-            << TO_SQL_BOOL(block.want_split) << ","
-            << TO_SQL_BOOL(block.key_block) << ","
-            << TO_SQL_BOOL(block.vert_seqno_incr) << ","
-            << block.flags << ","
-            << block.gen_utime << ","
-            << block.start_lt << ","
-            << block.end_lt << ","
-            << block.validator_list_hash_short << ","
-            << block.gen_catchain_seqno << ","
-            << block.min_ref_mc_seqno << ","
-            << block.prev_key_block_seqno << ","
-            << block.vert_seqno << ","
-            << TO_SQL_OPTIONAL(block.master_ref_seqno) << ","
-            << TO_SQL_STRING(block.rand_seed) << ","
-            << TO_SQL_STRING(block.created_by) << ","
-            << block.transactions.size()
-            << ")";
-      ++blocks_count_;
-    }
-  }
-  if (is_first) {
-    return;
-  }
-  query << " ON CONFLICT DO NOTHING";
 
-  // LOG(DEBUG) << "Running SQL query: " << query.str();
-  transaction.exec0(query.str());
-}
-
-std::string InsertBatchMcSeqnos::stringify(schema::ComputeSkipReason compute_skip_reason) {
+std::string InsertBatchPostgres::stringify(schema::ComputeSkipReason compute_skip_reason) {
   switch (compute_skip_reason) {
       case schema::ComputeSkipReason::cskip_no_state: return "no_state";
       case schema::ComputeSkipReason::cskip_bad_state: return "bad_state";
@@ -198,7 +174,8 @@ std::string InsertBatchMcSeqnos::stringify(schema::ComputeSkipReason compute_ski
   UNREACHABLE();
 }
 
-std::string InsertBatchMcSeqnos::stringify(schema::AccStatusChange acc_status_change) {
+
+std::string InsertBatchPostgres::stringify(schema::AccStatusChange acc_status_change) {
   switch (acc_status_change) {
       case schema::AccStatusChange::acst_unchanged: return "unchanged";
       case schema::AccStatusChange::acst_frozen: return "frozen";
@@ -207,7 +184,8 @@ std::string InsertBatchMcSeqnos::stringify(schema::AccStatusChange acc_status_ch
   UNREACHABLE();
 }
 
-std::string InsertBatchMcSeqnos::stringify(schema::AccountStatus account_status)
+
+std::string InsertBatchPostgres::stringify(schema::AccountStatus account_status)
 {
   switch (account_status) {
       case schema::AccountStatus::frozen: return "frozen";
@@ -218,7 +196,8 @@ std::string InsertBatchMcSeqnos::stringify(schema::AccountStatus account_status)
   UNREACHABLE();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::SplitMergeInfo& info) {
+
+std::string InsertBatchPostgres::jsonify(const schema::SplitMergeInfo& info) {
   auto jb = td::JsonBuilder();
   auto c = jb.enter_object();
   c("cur_shard_pfx_len", static_cast<int>(info.cur_shard_pfx_len));
@@ -229,7 +208,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::SplitMergeInfo& info) {
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::StorageUsedShort& s) {
+
+std::string InsertBatchPostgres::jsonify(const schema::StorageUsedShort& s) {
   auto jb = td::JsonBuilder();
   auto c = jb.enter_object();
   c("cells", std::to_string(s.cells));
@@ -238,7 +218,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::StorageUsedShort& s) {
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::TrStoragePhase& s) {
+
+std::string InsertBatchPostgres::jsonify(const schema::TrStoragePhase& s) {
   auto jb = td::JsonBuilder();
   auto c = jb.enter_object();
   c("storage_fees_collected", std::to_string(s.storage_fees_collected));
@@ -250,7 +231,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::TrStoragePhase& s) {
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::TrCreditPhase& c) {
+
+std::string InsertBatchPostgres::jsonify(const schema::TrCreditPhase& c) {
   auto jb = td::JsonBuilder();
   auto cc = jb.enter_object();
   cc("due_fees_collected", std::to_string(c.due_fees_collected));
@@ -259,7 +241,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::TrCreditPhase& c) {
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::TrActionPhase& action) {
+
+std::string InsertBatchPostgres::jsonify(const schema::TrActionPhase& action) {
   auto jb = td::JsonBuilder();
   auto c = jb.enter_object();
   c("success", td::JsonBool(action.success));
@@ -286,7 +269,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::TrActionPhase& action) {
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::TrBouncePhase& bounce) {
+
+std::string InsertBatchPostgres::jsonify(const schema::TrBouncePhase& bounce) {
   auto jb = td::JsonBuilder();
   auto c = jb.enter_object();
   if (std::holds_alternative<schema::TrBouncePhase_negfunds>(bounce)) {
@@ -307,7 +291,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::TrBouncePhase& bounce) {
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(const schema::TrComputePhase& compute) {
+
+std::string InsertBatchPostgres::jsonify(const schema::TrComputePhase& compute) {
   auto jb = td::JsonBuilder();
   auto c = jb.enter_object();
   if (std::holds_alternative<schema::TrComputePhase_skipped>(compute)) {
@@ -338,7 +323,8 @@ std::string InsertBatchMcSeqnos::jsonify(const schema::TrComputePhase& compute) 
   return jb.string_builder().as_cslice().str();
 }
 
-std::string InsertBatchMcSeqnos::jsonify(schema::TransactionDescr descr) {
+
+std::string InsertBatchPostgres::jsonify(schema::TransactionDescr descr) {
   char tmp[10000]; // Adjust the size if needed
   td::StringBuilder sb(td::MutableSlice{tmp, sizeof(tmp)});
   td::JsonBuilder jb(std::move(sb));
@@ -430,13 +416,131 @@ std::string InsertBatchMcSeqnos::jsonify(schema::TransactionDescr descr) {
   return jb.string_builder().as_cslice().str();
 }
 
-void InsertBatchMcSeqnos::insert_transactions(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
+
+std::string InsertBatchPostgres::jsonify(const schema::BlockReference& block_ref) {
+  td::JsonBuilder jb;
+  auto obj = jb.enter_object();
+
+  obj("workchain", td::JsonInt(block_ref.workchain));
+  obj("shard", td::JsonLong(block_ref.shard));
+  obj("seqno", td::JsonInt(block_ref.seqno));
+  obj.leave();
+
+  return jb.string_builder().as_cslice().str();
+}
+
+
+
+std::string InsertBatchPostgres::jsonify(const std::vector<schema::BlockReference>& prev_blocks) {
+  td::JsonBuilder jb;
+  auto obj = jb.enter_array();
+
+  for (auto & p : prev_blocks) {
+    obj.enter_value() << td::JsonRaw(jsonify(p));
+  }
+  obj.leave();
+  return jb.string_builder().as_cslice().str();
+}
+
+
+void InsertBatchPostgres::insert_blocks(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
   std::ostringstream query;
-  query << "INSERT INTO transactions (block_workchain, block_shard, block_seqno, account, hash, lt, prev_trans_hash, prev_trans_lt, now, orig_status, end_status, "
+  query << "INSERT INTO blocks (workchain, shard, seqno, root_hash, file_hash, mc_block_workchain, "
+                                "mc_block_shard, mc_block_seqno, global_id, version, after_merge, before_split, "
+                                "after_split, want_merge, want_split, key_block, vert_seqno_incr, flags, gen_utime, start_lt, "
+                                "end_lt, validator_list_hash_short, gen_catchain_seqno, min_ref_mc_seqno, "
+                                "prev_key_block_seqno, vert_seqno, master_ref_seqno, rand_seed, created_by, tx_count, prev_blocks) VALUES ";
+
+  bool is_first = true;
+  for (const auto& task : insert_tasks) {
+    for (const auto& block : task.parsed_block_->blocks_) {
+      if (is_first) {
+        is_first = false;
+      } else {
+        query << ", ";
+      }
+      query << "("
+            << block.workchain << ","
+            << block.shard << ","
+            << block.seqno << ","
+            << TO_SQL_STRING(block.root_hash) << ","
+            << TO_SQL_STRING(block.file_hash) << ","
+            << TO_SQL_OPTIONAL(block.mc_block_workchain) << ","
+            << TO_SQL_OPTIONAL(block.mc_block_shard) << ","
+            << TO_SQL_OPTIONAL(block.mc_block_seqno) << ","
+            << block.global_id << ","
+            << block.version << ","
+            << TO_SQL_BOOL(block.after_merge) << ","
+            << TO_SQL_BOOL(block.before_split) << ","
+            << TO_SQL_BOOL(block.after_split) << ","
+            << TO_SQL_BOOL(block.want_merge) << ","
+            << TO_SQL_BOOL(block.want_split) << ","
+            << TO_SQL_BOOL(block.key_block) << ","
+            << TO_SQL_BOOL(block.vert_seqno_incr) << ","
+            << block.flags << ","
+            << block.gen_utime << ","
+            << block.start_lt << ","
+            << block.end_lt << ","
+            << block.validator_list_hash_short << ","
+            << block.gen_catchain_seqno << ","
+            << block.min_ref_mc_seqno << ","
+            << block.prev_key_block_seqno << ","
+            << block.vert_seqno << ","
+            << TO_SQL_OPTIONAL(block.master_ref_seqno) << ","
+            << TO_SQL_STRING(block.rand_seed) << ","
+            << TO_SQL_STRING(block.created_by) << ","
+            << block.transactions.size() << ","
+            << "'" << jsonify(block.prev_blocks) << "'"
+            << ")";
+    }
+  }
+  if (is_first) {
+    return;
+  }
+  query << " ON CONFLICT DO NOTHING";
+
+  // LOG(DEBUG) << "Running SQL query: " << query.str();
+  transaction.exec0(query.str());
+}
+
+
+void InsertBatchPostgres::insert_shard_state(pqxx::work &transaction, const std::vector<InsertTaskStruct> &insert_tasks_) {
+  std::ostringstream query;
+  query << "INSERT INTO shard_state (mc_seqno, workchain, shard, seqno) VALUES ";
+
+  bool is_first = true;
+  for (const auto& task : insert_tasks_) {
+    for (const auto& shard : task.parsed_block_->shard_state_) {
+      if (is_first) {
+        is_first = false;
+      } else {
+        query << ", ";
+      }
+      query << "("
+            << shard.mc_seqno << ","
+            << shard.workchain << ","
+            << shard.shard << ","
+            << shard.seqno
+            << ")";
+    }
+  }
+  if (is_first) {
+    return;
+  }
+  query << " ON CONFLICT DO NOTHING";
+
+  // LOG(DEBUG) << "Running SQL query: " << query.str();
+  transaction.exec0(query.str());
+}
+
+
+void InsertBatchPostgres::insert_transactions(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
+  std::ostringstream query;
+  query << "INSERT INTO transactions (block_workchain, block_shard, block_seqno, mc_block_seqno, account, hash, lt, prev_trans_hash, prev_trans_lt, now, orig_status, end_status, "
                                       "total_fees, account_state_hash_before, account_state_hash_after, description) VALUES ";
   bool is_first = true;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto &blk : mc_block->blocks_) {
+  for (const auto& task : insert_tasks) {
+    for (const auto &blk : task.parsed_block_->blocks_) {
       for (const auto& transaction : blk.transactions) {
         if (is_first) {
           is_first = false;
@@ -447,6 +551,7 @@ void InsertBatchMcSeqnos::insert_transactions(pqxx::work &transaction, const std
               << blk.workchain << ","
               << blk.shard << ","
               << blk.seqno << ","
+              << TO_SQL_OPTIONAL(blk.mc_block_seqno) << ","
               << TO_SQL_STRING(convert::to_raw_address(transaction.account)) << ","
               << TO_SQL_STRING(td::base64_encode(transaction.hash.as_slice())) << ","
               << transaction.lt << ","
@@ -458,9 +563,8 @@ void InsertBatchMcSeqnos::insert_transactions(pqxx::work &transaction, const std
               << transaction.total_fees << ","
               << TO_SQL_STRING(td::base64_encode(transaction.account_state_hash_before.as_slice())) << ","
               << TO_SQL_STRING(td::base64_encode(transaction.account_state_hash_after.as_slice())) << ","
-              << "'" << jsonify(transaction.description) << "'"
+              << "'" << jsonify(transaction.description) << "'"  // FIXME: remove for production
               << ")";
-        ++transactions_count_;
       }
     }
   }
@@ -474,9 +578,8 @@ void InsertBatchMcSeqnos::insert_transactions(pqxx::work &transaction, const std
 }
 
 
-void InsertBatchMcSeqnos::insert_messsages(pqxx::work &transaction, const std::vector<schema::Message> &messages, const std::vector<MsgBody>& message_bodies, const std::vector<TxMsg> &tx_msgs) {
-  messages_count_ = messages.size();
-  if (!messages_count_) {
+void InsertBatchPostgres::insert_messsages(pqxx::work &transaction, const std::vector<schema::Message> &messages, const std::vector<MsgBody>& message_bodies, const std::vector<TxMsg> &tx_msgs) {
+  if (!messages.size()) {
     return;
   }
   
@@ -487,7 +590,7 @@ void InsertBatchMcSeqnos::insert_messsages(pqxx::work &transaction, const std::v
 
 const int max_chunk_size = 1000000;
 
-void InsertBatchMcSeqnos::insert_messages_contents(const std::vector<MsgBody>& message_bodies, pqxx::work& transaction) {
+void InsertBatchPostgres::insert_messages_contents(const std::vector<MsgBody>& message_bodies, pqxx::work& transaction) {
   std::ostringstream query;
   bool is_first = true;
   auto exec_query = [&]() {
@@ -522,7 +625,7 @@ void InsertBatchMcSeqnos::insert_messages_contents(const std::vector<MsgBody>& m
   }
 }
 
-void InsertBatchMcSeqnos::insert_messages_impl(const std::vector<schema::Message>& messages, pqxx::work& transaction) {
+void InsertBatchPostgres::insert_messages_impl(const std::vector<schema::Message>& messages, pqxx::work& transaction) {
   std::ostringstream query;
   bool is_first = true;
   auto exec_query = [&]() {
@@ -572,7 +675,7 @@ void InsertBatchMcSeqnos::insert_messages_impl(const std::vector<schema::Message
   }
 }
 
-void InsertBatchMcSeqnos::insert_messages_txs(const std::vector<TxMsg>& tx_msgs, pqxx::work& transaction) {
+void InsertBatchPostgres::insert_messages_txs(const std::vector<TxMsg>& tx_msgs, pqxx::work& transaction) {
   std::ostringstream query;
   bool is_first = true;
   auto exec_query = [&]() {
@@ -607,13 +710,12 @@ void InsertBatchMcSeqnos::insert_messages_txs(const std::vector<TxMsg>& tx_msgs,
   }
 }
 
-
-void InsertBatchMcSeqnos::insert_account_states(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
+void InsertBatchPostgres::insert_account_states(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
   std::ostringstream query;
   query << "INSERT INTO account_states (hash, account, balance, account_status, frozen_hash, code_hash, data_hash) VALUES ";
   bool is_first = true;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto& account_state : mc_block->account_states_) {
+  for (const auto& task : insert_tasks) {
+    for (const auto& account_state : task.parsed_block_->account_states_) {
       if (is_first) {
         is_first = false;
       } else {
@@ -638,10 +740,10 @@ void InsertBatchMcSeqnos::insert_account_states(pqxx::work &transaction, const s
   transaction.exec0(query.str());
 }
 
-void InsertBatchMcSeqnos::insert_latest_account_states(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
+void InsertBatchPostgres::insert_latest_account_states(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
   std::unordered_map<std::string, schema::AccountState> latest_account_states;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto& account_state : mc_block->account_states_) {
+  for (const auto& task : insert_tasks) {
+    for (const auto& account_state : task.parsed_block_->account_states_) {
       auto account_addr = convert::to_raw_address(account_state.account);
       if (latest_account_states.find(account_addr) == latest_account_states.end()) {
         latest_account_states[account_addr] = account_state;
@@ -691,12 +793,13 @@ void InsertBatchMcSeqnos::insert_latest_account_states(pqxx::work &transaction, 
   transaction.exec0(query.str());
 }
 
-void InsertBatchMcSeqnos::insert_jetton_transfers(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
+
+void InsertBatchPostgres::insert_jetton_transfers(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
   std::ostringstream query;
   query << "INSERT INTO jetton_transfers (transaction_hash, query_id, amount, source, destination, jetton_wallet_address, response_destination, custom_payload, forward_ton_amount, forward_payload) VALUES ";
   bool is_first = true;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto& transfer : mc_block->get_events<JettonTransfer>()) {
+  for (const auto& task : insert_tasks) {
+    for (const auto& transfer : task.parsed_block_->get_events<JettonTransfer>()) {
       if (is_first) {
         is_first = false;
       } else {
@@ -731,12 +834,12 @@ void InsertBatchMcSeqnos::insert_jetton_transfers(pqxx::work &transaction, const
   transaction.exec0(query.str());
 }
 
-void InsertBatchMcSeqnos::insert_jetton_burns(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
+void InsertBatchPostgres::insert_jetton_burns(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
   std::ostringstream query;
   query << "INSERT INTO jetton_burns (transaction_hash, query_id, owner, jetton_wallet_address, amount, response_destination, custom_payload) VALUES ";
   bool is_first = true;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto& burn : mc_block->get_events<JettonBurn>()) {
+  for (const auto& task : insert_tasks) {
+    for (const auto& burn : task.parsed_block_->get_events<JettonBurn>()) {
       if (is_first) {
         is_first = false;
       } else {
@@ -766,12 +869,12 @@ void InsertBatchMcSeqnos::insert_jetton_burns(pqxx::work &transaction, const std
   transaction.exec0(query.str());
 }
 
-void InsertBatchMcSeqnos::insert_nft_transfers(pqxx::work &transaction, const std::vector<ParsedBlockPtr>& mc_blocks) {
+void InsertBatchPostgres::insert_nft_transfers(pqxx::work &transaction, const std::vector<InsertTaskStruct>& insert_tasks) {
   std::ostringstream query;
   query << "INSERT INTO nft_transfers (transaction_hash, query_id, nft_item_address, old_owner, new_owner, response_destination, custom_payload, forward_amount, forward_payload) VALUES ";
   bool is_first = true;
-  for (const auto& mc_block : mc_blocks) {
-    for (const auto& transfer : mc_block->get_events<NFTTransfer>()) {
+  for (const auto& task : insert_tasks) {
+    for (const auto& transfer : task.parsed_block_->get_events<NFTTransfer>()) {
       if (is_first) {
         is_first = false;
       } else {
@@ -805,18 +908,18 @@ void InsertBatchMcSeqnos::insert_nft_transfers(pqxx::work &transaction, const st
   transaction.exec0(query.str());
 }
 
-class UpsertJettonWallet: public td::actor::Actor {
+class UpsertJettonWalletPostgres: public td::actor::Actor {
 private:
   std::string connection_string_;
   JettonWalletData wallet_;
   td::Promise<td::Unit> promise_;
 public:
-  UpsertJettonWallet(std::string connection_string, JettonWalletData wallet, td::Promise<td::Unit> promise): 
+  UpsertJettonWalletPostgres(std::string connection_string, JettonWalletData wallet, td::Promise<td::Unit> promise): 
     connection_string_(std::move(connection_string)), 
     wallet_(std::move(wallet)), 
     promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created UpsertJettonWallet";
+    LOG(DEBUG) << "Created UpsertJettonWalletPostgres";
   }
 
   void start_up() {
@@ -861,18 +964,18 @@ public:
 };
 
 
-class GetJettonWallet : public td::actor::Actor {
+class GetJettonWalletPostgres : public td::actor::Actor {
 private:
   std::string connection_string_;
   std::string address_;
   td::Promise<JettonWalletData> promise_;
 public:
-  GetJettonWallet(std::string connection_string, std::string address, td::Promise<JettonWalletData> promise)
+  GetJettonWalletPostgres(std::string connection_string, std::string address, td::Promise<JettonWalletData> promise)
     : connection_string_(std::move(connection_string))
     , address_(std::move(address))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created GetJettonWallet";
+    LOG(DEBUG) << "Created GetJettonWalletPostgres";
   }
 
   void start_up() override {
@@ -921,18 +1024,18 @@ public:
   }
 };
 
-class UpsertJettonMaster : public td::actor::Actor {
+class UpsertJettonMasterPostgres : public td::actor::Actor {
 private:
   std::string connection_string_;
   JettonMasterData master_data_;
   td::Promise<td::Unit> promise_;
 public:
-  UpsertJettonMaster(std::string connection_string, JettonMasterData master_data, td::Promise<td::Unit> promise)
+  UpsertJettonMasterPostgres(std::string connection_string, JettonMasterData master_data, td::Promise<td::Unit> promise)
     : connection_string_(std::move(connection_string))
     , master_data_(std::move(master_data))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created UpsertJettonMaster";
+    LOG(DEBUG) << "Created UpsertJettonMasterPostgres";
   }
 
   void start_up() override {
@@ -984,18 +1087,18 @@ public:
   }
 };
 
-class GetJettonMaster : public td::actor::Actor {
+class GetJettonMasterPostgres : public td::actor::Actor {
 private:
   std::string connection_string_;
   std::string address_;
   td::Promise<JettonMasterData> promise_;
 public:
-  GetJettonMaster(std::string connection_string, std::string address, td::Promise<JettonMasterData> promise)
+  GetJettonMasterPostgres(std::string connection_string, std::string address, td::Promise<JettonMasterData> promise)
     : connection_string_(std::move(connection_string))
     , address_(std::move(address))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created GetJettonMaster";
+    LOG(DEBUG) << "Created GetJettonMasterPostgres";
   }
 
   void start_up() override {
@@ -1050,19 +1153,19 @@ public:
   }
 };
 
-class UpsertNFTCollection: public td::actor::Actor {
+class UpsertNFTCollectionPostgres: public td::actor::Actor {
 private:
   std::string connection_string_;
   NFTCollectionData collection_;
   td::Promise<td::Unit> promise_;
 
 public:
-  UpsertNFTCollection(std::string connection_string, NFTCollectionData collection, td::Promise<td::Unit> promise)
+  UpsertNFTCollectionPostgres(std::string connection_string, NFTCollectionData collection, td::Promise<td::Unit> promise)
     : connection_string_(std::move(connection_string))
     , collection_(std::move(collection))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created UpsertNFTCollection";
+    LOG(DEBUG) << "Created UpsertNFTCollectionPostgres";
   }
 
   void start_up() override {
@@ -1110,18 +1213,18 @@ public:
   }
 };
 
-class GetNFTCollection : public td::actor::Actor {
+class GetNFTCollectionPostgres : public td::actor::Actor {
 private:
   std::string connection_string_;
   std::string address_;
   td::Promise<NFTCollectionData> promise_;
 public:
-  GetNFTCollection(std::string connection_string, std::string address, td::Promise<NFTCollectionData> promise)
+  GetNFTCollectionPostgres(std::string connection_string, std::string address, td::Promise<NFTCollectionData> promise)
     : connection_string_(std::move(connection_string))
     , address_(std::move(address))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created GetNFTCollection";
+    LOG(DEBUG) << "Created GetNFTCollectionPostgres";
   }
 
   void start_up() override {
@@ -1177,19 +1280,19 @@ public:
   }
 };
 
-class UpsertNFTItem : public td::actor::Actor {
+class UpsertNFTItemPostgres : public td::actor::Actor {
 private:
   std::string connection_string_;
   NFTItemData item_data_;
   td::Promise<td::Unit> promise_;
 
 public:
-  UpsertNFTItem(std::string connection_string, NFTItemData item_data, td::Promise<td::Unit> promise)
+  UpsertNFTItemPostgres(std::string connection_string, NFTItemData item_data, td::Promise<td::Unit> promise)
     : connection_string_(std::move(connection_string))
     , item_data_(std::move(item_data))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created UpsertNFTItem";
+    LOG(DEBUG) << "Created UpsertNFTItemPostgres";
   }
 
   void start_up() override {
@@ -1226,19 +1329,19 @@ public:
   }
 };
 
-class GetNFTItem : public td::actor::Actor {
+class GetNFTItemPostgres : public td::actor::Actor {
 private:
   std::string connection_string_;
   std::string address_;
   td::Promise<NFTItemData> promise_;
 
 public:
-  GetNFTItem(std::string connection_string, std::string address, td::Promise<NFTItemData> promise)
+  GetNFTItemPostgres(std::string connection_string, std::string address, td::Promise<NFTItemData> promise)
     : connection_string_(std::move(connection_string))
     , address_(std::move(address))
     , promise_(std::move(promise))
   {
-    LOG(DEBUG) << "Created GetNFTItem";
+    LOG(DEBUG) << "Created GetNFTItemPostgres";
   }
 
   void start_up() override {
@@ -1289,140 +1392,47 @@ public:
   }
 };
 
-InsertManagerPostgres::InsertManagerPostgres(): 
-    inserted_count_(0),
-    start_time_(std::chrono::high_resolution_clock::now())
-{
-}
-
-void InsertManagerPostgres::start_up() {
-  alarm_timestamp() = td::Timestamp::in(1.0);
-}
-
-void InsertManagerPostgres::report_statistics() {
-  auto now_time_ = std::chrono::high_resolution_clock::now();
-  auto last_report_seconds_ = std::chrono::duration_cast<std::chrono::seconds>(now_time_ - last_verbose_time_);
-  if (last_report_seconds_.count() > 10) {
-    last_verbose_time_ = now_time_;
-
-    auto total_seconds_ = std::chrono::duration_cast<std::chrono::seconds>(now_time_ - start_time_);
-    auto tasks_per_second = double(inserted_count_) / total_seconds_.count();
-
-    LOG(INFO) << "Total: " << inserted_count_ 
-              << " Time: " << total_seconds_.count() 
-              << " (TPS: " << tasks_per_second << ")"
-              << " Queued: " << insert_queue_.size();
-  }
-}
-
-void InsertManagerPostgres::alarm() {
-  report_statistics();
-
-  LOG(DEBUG) << "insert queue size: " << insert_queue_.size();
-
-  std::vector<td::Promise<td::Unit>> promises;
-  std::vector<ParsedBlockPtr> schema_blocks;
-  int tx_count = 0;
-  while (!insert_queue_.empty() && tx_count < batch_tx_count_ && schema_blocks.size() < batch_blocks_count_ && parallel_insert_actors_ < max_parallel_insert_actors_) {
-    auto schema_block = std::move(insert_queue_.front());
-    insert_queue_.pop();
-
-    auto promise = std::move(promise_queue_.front());
-    promise_queue_.pop();
-
-    for (const auto& bl : schema_block->blocks_) {
-      tx_count += bl.transactions.size();
-    }
-
-    promises.push_back(std::move(promise));
-    schema_blocks.push_back(std::move(schema_block));
-    if(inserted_count_ == 0) {
-      start_time_ = std::chrono::high_resolution_clock::now();
-    }
-  }
-  bool scheduled = false;
-  if (!schema_blocks.empty()) {
-    scheduled = true;
-    auto P = td::PromiseCreator::lambda([this, promises = std::move(promises)](td::Result<td::Unit> R) mutable {
-      parallel_insert_actors_--;
-      if (R.is_error()) {
-        LOG(ERROR) << "Error inserting to PG: " << R.error();
-        for (auto& p : promises) {
-          p.set_error(R.error().clone());
-        }
-        return;
-      }
-      
-      for (auto& p : promises) {
-        p.set_result(td::Unit());
-      }
-      
-      inserted_count_ += promises.size();
-    });
-    parallel_insert_actors_++;
-    td::actor::create_actor<InsertBatchMcSeqnos>("insert_batch_mc_seqnos", credential.getConnectionString(), std::move(schema_blocks), std::move(P)).release();
-  }
-
-  if (!insert_queue_.empty() && scheduled) {
-    alarm_timestamp() = td::Timestamp::in(0.1);
-  } else {
-    alarm_timestamp() = td::Timestamp::in(1.0);
-  }
-}
-
-void InsertManagerPostgres::insert(ParsedBlockPtr block_ds, td::Promise<td::Unit> promise) {
-  insert_queue_.push(std::move(block_ds));
-  promise_queue_.push(std::move(promise));
-}
-
 void InsertManagerPostgres::upsert_jetton_wallet(JettonWalletData jetton_wallet, td::Promise<td::Unit> promise) {
-  td::actor::create_actor<UpsertJettonWallet>("upsertjettonwallet", credential.getConnectionString(), std::move(jetton_wallet), std::move(promise)).release();
+  td::actor::create_actor<UpsertJettonWalletPostgres>("upsertjettonwallet", credential_.get_connection_string(), std::move(jetton_wallet), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::get_jetton_wallet(std::string address, td::Promise<JettonWalletData> promise) {
-  td::actor::create_actor<GetJettonWallet>("getjettonwallet", credential.getConnectionString(), std::move(address), std::move(promise)).release();
+  td::actor::create_actor<GetJettonWalletPostgres>("getjettonwallet", credential_.get_connection_string(), std::move(address), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::upsert_jetton_master(JettonMasterData jetton_wallet, td::Promise<td::Unit> promise) {
-  td::actor::create_actor<UpsertJettonMaster>("upsertjettonmaster", credential.getConnectionString(), std::move(jetton_wallet), std::move(promise)).release();
+  td::actor::create_actor<UpsertJettonMasterPostgres>("upsertjettonmaster", credential_.get_connection_string(), std::move(jetton_wallet), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::get_jetton_master(std::string address, td::Promise<JettonMasterData> promise) {
-  td::actor::create_actor<GetJettonMaster>("getjettonmaster", credential.getConnectionString(), std::move(address), std::move(promise)).release();
+  td::actor::create_actor<GetJettonMasterPostgres>("getjettonmaster", credential_.get_connection_string(), std::move(address), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::upsert_nft_collection(NFTCollectionData nft_collection, td::Promise<td::Unit> promise) {
-  td::actor::create_actor<UpsertNFTCollection>("upsertnftcollection", credential.getConnectionString(), std::move(nft_collection), std::move(promise)).release();
+  td::actor::create_actor<UpsertNFTCollectionPostgres>("upsertnftcollection", credential_.get_connection_string(), std::move(nft_collection), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::get_nft_collection(std::string address, td::Promise<NFTCollectionData> promise) {
-  td::actor::create_actor<GetNFTCollection>("getnftcollection", credential.getConnectionString(), std::move(address), std::move(promise)).release();
+  td::actor::create_actor<GetNFTCollectionPostgres>("getnftcollection", credential_.get_connection_string(), std::move(address), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::upsert_nft_item(NFTItemData nft_item, td::Promise<td::Unit> promise) {
-  td::actor::create_actor<UpsertNFTItem>("upsertnftitem", credential.getConnectionString(), std::move(nft_item), std::move(promise)).release();
+  td::actor::create_actor<UpsertNFTItemPostgres>("upsertnftitem", credential_.get_connection_string(), std::move(nft_item), std::move(promise)).release();
 }
 
 void InsertManagerPostgres::get_nft_item(std::string address, td::Promise<NFTItemData> promise) {
-  td::actor::create_actor<GetNFTItem>("getnftitem", credential.getConnectionString(), std::move(address), std::move(promise)).release();
+  td::actor::create_actor<GetNFTItemPostgres>("getnftitem", credential_.get_connection_string(), std::move(address), std::move(promise)).release();
 }
 
-std::string InsertManagerPostgres::PostgresCredential::getConnectionString()  {
-  return (
-    "hostaddr=" + host +
-    " port=" + std::to_string(port) + 
-    (user.length() ? " user=" + user : "") +
-    (password.length() ? " password=" + password : "") +
-    (dbname.length() ? " dbname=" + dbname : "")
-  );
+void InsertManagerPostgres::create_insert_actor(std::vector<InsertTaskStruct> insert_tasks, td::Promise<td::Unit> promise) {
+  td::actor::create_actor<InsertBatchPostgres>("insert_batch_postgres", credential_, std::move(insert_tasks), std::move(promise)).release();
 }
-
 
 void InsertManagerPostgres::get_existing_seqnos(td::Promise<std::vector<std::uint32_t>> promise) {
   LOG(INFO) << "Reading existing seqnos";
   std::vector<std::uint32_t> existing_mc_seqnos;
   try {
-    pqxx::connection c(credential.getConnectionString());
+    pqxx::connection c(credential_.get_connection_string());
     pqxx::work txn(c);
     for (auto [seqno]: txn.query<std::uint32_t>("select seqno from blocks where workchain = -1")) {
       existing_mc_seqnos.push_back(seqno);

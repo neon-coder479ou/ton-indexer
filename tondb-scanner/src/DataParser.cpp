@@ -24,7 +24,7 @@ void ParseQuery::start_up() {
 
 td::Status ParseQuery::parse_impl() {
   td::optional<schema::Block> mc_block;
-  for (auto &block_ds : mc_block_) {
+  for (auto &block_ds : mc_block_.shard_blocks_diff_) {
     // common block info
     block::gen::Block::Record blk;
     block::gen::BlockInfo::Record info;
@@ -34,7 +34,7 @@ td::Status ParseQuery::parse_impl() {
     }
 
     // block details
-    auto schema_block = parse_block(block_ds.block_data->block_id(), blk, info, extra, mc_block);
+    auto schema_block = parse_block(block_ds.block_data->root_cell(), block_ds.block_data->block_id(), blk, info, extra, mc_block);
     if (!mc_block) {
         mc_block = schema_block;
     }
@@ -48,11 +48,22 @@ td::Status ParseQuery::parse_impl() {
 
     result->blocks_.push_back(schema_block);
   }
+
+  // shard details
+  for (auto &block_ds : mc_block_.shard_blocks_) {
+    auto shard_block = parse_shard_state(mc_block.value().seqno, block_ds.block_data->block_id());
+    result->shard_state_.push_back(shard_block);
+  }
+
   result->mc_block_ = mc_block_;
   return td::Status::OK();
 }
 
-schema::Block ParseQuery::parse_block(const ton::BlockIdExt& blk_id, block::gen::Block::Record& blk, const block::gen::BlockInfo::Record& info, 
+schema::MasterchainBlockShard ParseQuery::parse_shard_state(td::uint32 mc_seqno, const ton::BlockIdExt& shard_blk_id) {
+  return {mc_seqno, shard_blk_id.id.workchain, static_cast<int64_t>(shard_blk_id.id.shard), shard_blk_id.id.seqno};
+}
+
+schema::Block ParseQuery::parse_block(const td::Ref<vm::Cell>& root_cell, const ton::BlockIdExt& blk_id, block::gen::Block::Record& blk, const block::gen::BlockInfo::Record& info, 
                           const block::gen::BlockExtra::Record& extra, td::optional<schema::Block> &mc_block) {
   schema::Block block;
   block.workchain = blk_id.id.workchain;
@@ -65,11 +76,17 @@ schema::Block ParseQuery::parse_block(const ton::BlockIdExt& blk_id, block::gen:
       block.mc_block_shard = mc_block.value().shard;
       block.mc_block_seqno = mc_block.value().seqno;
   }
+  else if (block.workchain == -1) {
+      block.mc_block_workchain = block.workchain;
+      block.mc_block_shard = block.shard;
+      block.mc_block_seqno = block.seqno;
+  }
   block.global_id = blk.global_id;
   block.version = info.version;
   block.after_merge = info.after_merge;
   block.before_split = info.before_split;
   block.after_split = info.after_split;
+  block.want_merge = info.want_merge;
   block.want_split = info.want_split;
   block.key_block = info.key_block;
   block.vert_seqno_incr = info.vert_seqno_incr;
@@ -89,6 +106,16 @@ schema::Block ParseQuery::parse_block(const ton::BlockIdExt& blk_id, block::gen:
   }
   block.rand_seed = td::base64_encode(extra.rand_seed.as_slice());
   block.created_by = td::base64_encode(extra.created_by.as_slice());
+
+  // prev blocks
+  std::vector<ton::BlockIdExt> prev;
+  ton::BlockIdExt mc_blkid;
+  bool after_split;
+  auto res = block::unpack_block_prev_blk_ext(root_cell, blk_id, prev, mc_blkid, after_split);
+
+  for(auto& p : prev) {
+    block.prev_blocks.push_back({p.id.workchain, static_cast<int64_t>(p.id.shard), p.id.seqno});
+  }
   return block;
 }
 
@@ -619,7 +646,7 @@ td::Result<schema::AccountState> ParseQuery::parse_account(td::Ref<vm::Cell> acc
   TRY_RESULT_ASSIGN(schema_account.balance, convert::to_balance(storage.balance));
   schema_account.timestamp = gen_utime;
   schema_account.last_trans_lt = storage.last_trans_lt;
-
+  
   int account_state_tag = block::gen::t_AccountState.get_tag(storage.state.write());
   switch (account_state_tag) {
     case block::gen::AccountState::account_uninit:

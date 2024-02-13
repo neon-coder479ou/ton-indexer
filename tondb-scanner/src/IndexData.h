@@ -221,22 +221,29 @@ struct Transaction {
   TransactionDescr description;
 };
 
+struct BlockReference {
+  int32_t workchain;
+  int64_t shard;
+  uint32_t seqno;
+};
+
 struct Block {
   int32_t workchain;
   int64_t shard;
-  int32_t seqno;
+  uint32_t seqno;
   std::string root_hash;
   std::string file_hash;
 
   td::optional<int32_t> mc_block_workchain;
   td::optional<int64_t> mc_block_shard;
-  td::optional<int32_t> mc_block_seqno;
+  td::optional<uint32_t> mc_block_seqno;
   
   int32_t global_id;
   int32_t version;
   bool after_merge;
   bool before_split;
   bool after_split;
+  bool want_merge;
   bool want_split;
   bool key_block;
   bool vert_seqno_incr;
@@ -254,6 +261,15 @@ struct Block {
   std::string created_by;
 
   std::vector<Transaction> transactions;
+  std::vector<BlockReference> prev_blocks;
+};
+
+struct MasterchainBlockShard {
+  uint32_t mc_seqno;
+  
+  int32_t workchain;
+  int64_t shard;
+  uint32_t seqno;
 };
 
 struct AccountState {
@@ -360,7 +376,12 @@ struct BlockDataState {
   td::Ref<ton::validator::ShardState> block_state;
 };
 
-using MasterchainBlockDataState = std::vector<BlockDataState>;
+// using MasterchainBlockDataState = std::vector<BlockDataState>;
+struct MasterchainBlockDataState {
+  std::vector<BlockDataState> shard_blocks_;  // shard state like /shards method
+  std::vector<BlockDataState> shard_blocks_diff_;  // blocks corresponding to mc_block.
+};
+
 using BlockchainEvent = std::variant<JettonTransfer, 
                                      JettonBurn,
                                      NFTTransfer>;
@@ -370,6 +391,7 @@ struct ParsedBlock {
 
   std::vector<schema::Block> blocks_;
   std::vector<schema::AccountState> account_states_;
+  std::vector<schema::MasterchainBlockShard> shard_state_;
 
   std::vector<BlockchainEvent> events_;
   
