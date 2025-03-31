@@ -41,10 +41,10 @@
       ansible.builtin.file:
         path: "{{ build_path }}/CMakeCache.txt"
         state: absent
-    - name: Build the golang binaries
+    - name: Build ton-emulate-go and ton-trace-task-emulator
       ansible.builtin.shell: |
           mkdir -p {{ build_path }}
-          cmake -DCMAKE_BUILD_TYPE=Release -DPORTABLE=1 -S . -B {{ build_path }} > {{ build_path }}/prepare.log 2>&1
+          cmake -DCMAKE_BUILD_TYPE=Release -S . -B {{ build_path }} > {{ build_path }}/prepare.log 2>&1
           cmake --build {{ build_path }} --parallel $(nproc) --target ton-emulate-go ton-trace-task-emulator > {{ build_path }}/build.log 2>&1
       changed_when: true
       vars:
@@ -103,7 +103,7 @@
         virtualenv_command: "python3 -m venv"
         extra_args: "--no-cache-dir"
     
-    - name: Setup services
+    - name: Setup emulate_api and trace_task_emulator services 
       ansible.builtin.template:
         src: "ansible/systemd.service.j2"
         dest: "{{ systemd_service_path }}/{{ service_name }}.service"
@@ -117,21 +117,7 @@
         - emulate_api
         - trace_task_emulator
     
-    - name: Setup services
-      ansible.builtin.template:
-        src: "ansible/systemd.service.j2"
-        dest: "{{ systemd_service_path }}/{{ service_name }}.service"
-        mode: "0644"
-        force: true
-      vars:
-        service: "{{ services[item] }}"
-        service_name: "{{ stack_name }}__{{ item }}"
-        start_cmd: "{{ deploy_path }}/{{ service_name }} {{ service.additional_args }}"
-      with_items:
-        - emulate_api
-        - trace_task_emulator
-    
-    - name: Setup services
+    - name: Setup action classifier service
       ansible.builtin.template:
         src: "ansible/systemd.service.j2"
         dest: "{{ systemd_service_path }}/{{ service_name }}.service"
