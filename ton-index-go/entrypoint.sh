@@ -31,7 +31,13 @@ case $TON_INDEXER_IS_TESTNET in
 esac
 
 if [ ! -z "$TON_INDEXER_TON_HTTP_API_ENDPOINT" ]; then
+    echo "http-api endpoint is specified"
     INDEX_ARGS="$INDEX_ARGS -v2 ${TON_INDEXER_TON_HTTP_API_ENDPOINT}"
+fi
+
+if [ ! -z "$TON_INDEXER_IMGPROXY_BASEURL" ]; then
+    echo "imgproxy baseurl is specified"
+    INDEX_ARGS="$INDEX_ARGS -imgproxy-baseurl ${TON_INDEXER_IMGPROXY_BASEURL}"
 fi
 
 echo "Args: $INDEX_ARGS"
